@@ -187,9 +187,12 @@ class RehearsalController:
             "checksum": f"sha256:sample-{ordinal}-a91f",
         }
 
-    def _seed_volumes(self) -> None:
+    def _seed_volumes(self, *, fresh: bool = False) -> None:
         for ordinal in range(self.replicas):
-            self.store.seed(ordinal, self._sample_data(ordinal))
+            if fresh:
+                self.store.replace_sample(ordinal, self._sample_data(ordinal))
+            else:
+                self.store.seed(ordinal, self._sample_data(ordinal))
 
     def _new_uid(self, ordinal: int) -> str:
         return f"{self.statefulset}-{ordinal}-{secrets.token_hex(4)}"
@@ -215,9 +218,9 @@ class RehearsalController:
 
     def reset(self, *, wipe_volumes: bool = True, log: bool = True) -> None:
         with self._lock:
-            if wipe_volumes:
-                self.store.reset()
-            self._seed_volumes()
+            # Clear the in-memory pods first.  If writing the new samples is
+            # interrupted, the process no longer claims the old pods are
+            # running against volumes that have already moved on.
             self.pods = {}
             self.retired = []
             self.rollout = None
@@ -225,6 +228,15 @@ class RehearsalController:
             self.baseline_image = None
             self.revision_seq = 0
             self.events = []
+            self.store.release_all()
+            # ``wipe_volumes`` installs a new sample for every ordinal.  Each
+            # ordinal's payload and mount counter are switched together by an
+            # atomic state-file replace, so an interrupted reset leaves that
+            # ordinal fully on the old sample/counter or fully on the new one.
+            if wipe_volumes:
+                self._seed_volumes(fresh=True)
+            else:
+                self._seed_volumes()
             for ordinal in range(self.replicas):
                 pod = self._make_pod(ordinal, self.stable_image, "baseline", ready=True)
                 self.pods[ordinal] = pod
@@ -243,9 +255,9 @@ class RehearsalController:
             ready=ready,
             ready_at=_now() if ready else None,
         )
-        volume = self.store.attach(ordinal, pod.uid)
-        self.store.write(
+        volume = self.store.attach(
             ordinal,
+            pod.uid,
             last_writer=pod.uid,
             last_image=image,
             last_mount_at=pod.created_at,

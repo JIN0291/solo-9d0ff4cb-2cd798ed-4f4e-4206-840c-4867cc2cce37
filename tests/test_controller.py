@@ -7,9 +7,13 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import json
+import os
+
 import pytest
 
 from rehearsal.controller import RehearsalController, RehearsalError
+from rehearsal.store import VolumeStore
 
 BAD = "registry.example.com/payments-api:1.5.0-rc3"
 GOOD = "registry.example.com/payments-api:1.4.2"
@@ -292,3 +296,236 @@ def test_paused_upgrade_continue_is_dead_after_rollback(ctl):
     with pytest.raises(RehearsalError):
         ctl.continue_rollout(rollout_id=rollback_id)
     assert row(state, 2)["pod"]["uid"] == row(state, 2)["volume"]["owner"]
+
+
+# --------------------------------------------------------------- volume durability
+
+
+def _legacy_volume(root, ordinal, *, orders=3, mounts=7, tenant=None):
+    """Write a pre-change single-file JSON volume, as older versions left it."""
+    os.makedirs(root, exist_ok=True)
+    claim = f"data-payments-{ordinal}"
+    data = {
+        "ordinal": ordinal,
+        "tenant": tenant or f"tenant-old-{ordinal}",
+        "schema": "orders-v0",
+        "orders": [{"id": f"OLD-{ordinal}-{i}", "amount": i} for i in range(orders)],
+        "checksum": f"sha256:old-{ordinal}",
+        "mounts": mounts,
+        "last_writer": "old-pod",
+        "last_image": "registry.example.com/payments-api:1.0.0",
+        "last_mount_at": "2020-01-01T00:00:00+00:00",
+    }
+    path = os.path.join(root, claim + ".json")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"claim": claim, "ordinal": ordinal, "data": data},
+                            indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def _volume_write_sizes(store):
+    sizes = []
+    original = store._write_text_atomic
+
+    def wrapped(path, text):
+        sizes.append(len(text.encode("utf-8")))
+        return original(path, text)
+
+    store._write_text_atomic = wrapped
+    return sizes
+
+
+def _mount(state, ordinal):
+    return row(state, ordinal)["volume"]["data"]["mounts"]
+
+
+def test_existing_legacy_volume_is_used_without_rewrite(tmp_path):
+    root = str(tmp_path / "volumes")
+    paths = [_legacy_volume(root, o, tenant=f"acme-{o}") for o in range(3)]
+    before = {p: open(p, "rb").read() for p in paths}
+
+    ctl = RehearsalController(root)
+    state = ctl.state()
+    for ordinal in range(3):
+        data = row(state, ordinal)["volume"]["data"]
+        assert data["tenant"] == f"acme-{ordinal}"
+        assert data["schema"] == "orders-v0"
+        assert data["orders"]
+        assert data["mounts"] == 8  # 7 recorded + the baseline pod's first mount
+        assert data["last_writer"] == pod(state, ordinal)["uid"]
+        assert data["last_image"] == GOOD
+    assert all(open(p, "rb").read() == before[p] for p in paths)
+
+
+def test_attach_and_detach_write_bytes_independent_of_order_count(tmp_path):
+    per_op = {}
+    for orders in (3, 5000):
+        root = str(tmp_path / f"vol-{orders}")
+        for ordinal in range(3):
+            _legacy_volume(root, ordinal, orders=orders)
+        ctl = RehearsalController(root)
+        sizes = _volume_write_sizes(ctl.store)
+        state = ctl.start_upgrade(BAD)
+        for ordinal in (2, 1, 0):
+            state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+        state = ctl.start_rollback()
+        for ordinal in (2, 1, 0):
+            state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+        assert state["invariants"]["ok"]
+        per_op[orders] = sizes
+        # Every write is a small metadata record, never the order payload.
+        assert max(sizes) < 1024
+        assert sum(sizes) < 4096
+
+    assert per_op[3] == per_op[5000]
+    assert len(per_op[3]) == 6  # 3 ordinals x (upgrade mount, rollback mount)
+
+
+def test_upgrade_and_rollback_continue_legacy_mount_count(tmp_path):
+    root = str(tmp_path / "volumes")
+    paths = [_legacy_volume(root, o, mounts=41) for o in range(3)]
+    before = {p: open(p, "rb").read() for p in paths}
+    ctl = RehearsalController(root)
+    assert all(_mount(ctl.state(), o) == 42 for o in range(3))
+
+    state = ctl.start_upgrade(BAD)
+    for ordinal in (2, 1, 0):
+        state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+    assert all(_mount(state, o) == 43 for o in range(3))
+    state = ctl.start_rollback()
+    for ordinal in (2, 1, 0):
+        state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+    assert all(_mount(state, o) == 44 for o in range(3))
+    assert all(open(p, "rb").read() == before[p] for p in paths)
+
+
+def test_reset_installs_new_sample_and_first_mount_is_one(tmp_path):
+    root = str(tmp_path / "volumes")
+    _legacy_volume(root, 0, mounts=99)
+    ctl = RehearsalController(root)
+    ctl.reset(wipe_volumes=True)
+    state = ctl.state()
+    for ordinal in range(3):
+        data = row(state, ordinal)["volume"]["data"]
+        assert data["schema"] == "orders-v1"
+        assert data["tenant"] == f"tenant-{ordinal + 1:02d}"
+        assert data["mounts"] == 1
+
+
+def test_interrupted_reset_keeps_per_ordinal_old_or_new(tmp_path, monkeypatch):
+    root = str(tmp_path / "volumes")
+    paths = [_legacy_volume(root, o) for o in range(3)]
+    old = {p: open(p, "rb").read() for p in paths}
+    ctl = RehearsalController(root)
+    old_mounts = {r["ordinal"]: r["volume"]["data"]["mounts"] for r in ctl.state()["pods"]}
+    store = ctl.store
+    real = store._atomic_write_json
+
+    def fail_on_second(ordinal):
+        def wrapped(path, obj):
+            if path.name == f"data-payments-{ordinal}.meta.json":
+                raise KeyboardInterrupt("power loss during reset")
+            return real(path, obj)
+        return wrapped
+
+    # Ordinal 0 commits; ordinal 1 dies after its payload was written but
+    # before its state file replaced the old one; ordinal 2 never starts.
+    monkeypatch.setattr(store, "_atomic_write_json", fail_on_second(1))
+    with pytest.raises(KeyboardInterrupt):
+        ctl.reset(wipe_volumes=True)
+    monkeypatch.setattr(store, "_atomic_write_json", real)
+
+    restarted = RehearsalController(root)
+    state = restarted.state()
+    by = {r["ordinal"]: r["volume"]["data"] for r in state["pods"]}
+    assert by[0]["schema"] == "orders-v1" and by[0]["mounts"] == 1
+    assert by[1]["schema"] == "orders-v0" and by[1]["mounts"] == old_mounts[1] + 1
+    assert by[2]["schema"] == "orders-v0" and by[2]["mounts"] == old_mounts[2] + 1
+    assert by[1]["orders"] == json.loads(old[paths[1]])["data"]["orders"]
+    assert state["invariants"]["ok"]
+
+
+def test_unreferenced_sample_from_hard_kill_is_cleaned_on_load(tmp_path):
+    root = str(tmp_path / "volumes")
+    _legacy_volume(root, 0)
+    store = VolumeStore(root, "payments")
+    store.replace_sample(0, {"schema": "orders-v1", "tenant": "new", "orders": []})
+    # Simulate a SIGKILL that left a freshly written sample payload behind.
+    stray = os.path.join(root, "data-payments-0.sample-deadbeef.json")
+    with open(stray, "w", encoding="utf-8") as fh:
+        json.dump({"claim": "data-payments-0", "ordinal": 0, "data": {"schema": "bogus"}}, fh)
+    again = VolumeStore(root, "payments")
+    assert not os.path.exists(stray)
+    assert again.snapshot()[0]["data"]["schema"] == "orders-v1"
+    # The active payload named by the state file is untouched.
+    referenced = json.loads(open(os.path.join(root, "data-payments-0.meta.json")).read())
+    assert os.path.exists(os.path.join(root, referenced["payload"]))
+
+
+def test_restart_after_upgrade_resumes_from_original_orders(tmp_path):
+    root = str(tmp_path / "volumes")
+    paths = [_legacy_volume(root, o) for o in range(3)]
+    old_orders = json.loads(open(paths[2]).read())["data"]["orders"]
+    ctl = RehearsalController(root)
+    state = ctl.start_upgrade(BAD)
+    state = ctl.report_ready(2, pod(state, 2)["uid"])
+    mounts = _mount(state, 2)
+
+    restarted = RehearsalController(root)
+    state = restarted.state()
+    data = row(state, 2)["volume"]["data"]
+    assert data["orders"] == old_orders
+    assert data["mounts"] == mounts + 1
+    assert row(state, 2)["volume"]["owner"] == pod(state, 2)["uid"]
+    assert state["invariants"]["ok"]
+
+
+def test_unreadable_state_payload_falls_back_to_original_orders(tmp_path):
+    root = str(tmp_path / "volumes")
+    _legacy_volume(root, 0, tenant="previous", mounts=7)
+    # A state file names a payload that is missing/corrupt (e.g. media damage).
+    corrupt = os.path.join(root, "data-payments-0.sample-bad.json")
+    with open(corrupt, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    state = {
+        "version": 1,
+        "claim": "data-payments-0",
+        "ordinal": 0,
+        "payload": "data-payments-0.sample-bad.json",
+        "metadata": {"mounts": 12},
+        "sample": "bad",
+    }
+    with open(os.path.join(root, "data-payments-0.meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    ctl = RehearsalController(root)
+    data = row(ctl.state(), 0)["volume"]["data"]
+    # The original orders and their own counter are used; the unreadable
+    # payload's counter is not borrowed.
+    assert data["schema"] == "orders-v0"
+    assert data["tenant"] == "previous"
+    assert data["mounts"] == 8  # original 7 + baseline mount
+    assert data["orders"]
+
+
+def test_failed_live_reset_releases_runtime_ownership(tmp_path, monkeypatch):
+    root = str(tmp_path / "volumes")
+    ctl = RehearsalController(root)
+    real = ctl.store.replace_sample
+
+    def crash_on_second(ordinal, data, **kwargs):
+        if ordinal == 1:
+            raise RuntimeError("simulated failure during reset")
+        return real(ordinal, data, **kwargs)
+
+    monkeypatch.setattr(ctl.store, "replace_sample", crash_on_second)
+    with pytest.raises(RuntimeError):
+        ctl.reset(wipe_volumes=True)
+    state = ctl.state()
+    assert state["pods"] == [] or all(p["pod"] is None for p in state["pods"])
+    assert state["invariants"]["issues"] == []
+    # A second reset on the same process succeeds and mounts each claim once.
+    monkeypatch.setattr(ctl.store, "replace_sample", real)
+    ctl.reset(wipe_volumes=True)
+    state = ctl.state()
+    assert state["invariants"]["ok"]
+    assert all(r["volume"]["data"]["mounts"] == 1 for r in state["pods"])

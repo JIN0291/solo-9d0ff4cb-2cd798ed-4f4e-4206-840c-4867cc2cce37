@@ -95,3 +95,20 @@ def test_healthz(client):
     res = client.get("/healthz")
     assert res.status_code == 200
     assert res.get_json()["ok"] is True
+
+
+def test_reset_then_state_has_new_sample_and_legacy_fields(client):
+    state = client.post("/api/upgrade", json={"image": BAD}).get_json()["state"]
+    for ordinal in (2, 1, 0):
+        uid = pod(state, ordinal)["uid"]
+        state = client.post(f"/api/pods/{ordinal}/ready", json={"uid": uid}).get_json()["state"]
+    state = client.post("/api/reset").get_json()["state"]
+    for entry in state["pods"]:
+        data = entry["volume"]["data"]
+        assert data["schema"] == "orders-v1"
+        assert data["mounts"] == 1
+        assert set(data) >= {
+            "tenant", "orders", "checksum", "mounts",
+            "last_writer", "last_image", "last_mount_at",
+        }
+    assert state["invariants"]["ok"]
